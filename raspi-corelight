@@ -385,6 +385,8 @@ installCorelight () {
 	   sudo cp /etc/corelight-softsensor.conf.example $corelightCfg;
 	fi
     sudo systemctl enable corelight-softsensor
+    # delete incompatible/corrupted CLI
+    sudo rm /opt/corelight/lib/zeek/corelight/command-line.zeek
 }
 
 installLicense () {
