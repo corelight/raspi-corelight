@@ -2,7 +2,7 @@
 # source <( curl https://raw.githubusercontent.com/corelight/raspi-corelight/main/raspi-corelight)
 
 
-corelightAtHomeVer="3.2"
+corelightAtHomeVer="3.3"
 corelight="corelight-softsensor"
 corelightAtHome="raspi-corelight"
 gitRepo="https://github.com/corelight/raspi-corelight.git"
@@ -161,7 +161,7 @@ corelightStat () {
     # Sensor info
     sensorStat=$(systemctl is-active $corelight | colorize)
     sensorEnabledStat=$(systemctl is-enabled $corelight | colorize)
-    sensorVersion=`$corelight -v`
+    sensorVersion=`corelightVersion`
 
     # Auto Update info
     #sysAutoUpdateStat=$(systemctl is-active apt-daily-upgrade.timer | colorize)
@@ -201,7 +201,7 @@ corelightStatus () {
     echo "Hostname:" $currentHostname
     echo "Host IP:" `hostname -I | colorize --cyan`
     echo "WAN  IP:" `wanIP | colorize --cyan`
-    echo "Corelight Version:" `$corelight -v | colorize --cyan `
+    echo "Corelight Version:" `corelightVersion | colorize --cyan `
     echo "Corelight License:" `licensed | colorize --cyan`
     echo "Corelight Service:" `sensorStatus | colorize`
     echo
@@ -300,13 +300,35 @@ updateAtHome () {
 }
 
 wanIP () {
-    host myip.opendns.com resolver1.opendns.com | grep "myip.opendns.com has" | awk '{print $4}'
+    curl -s --max-time 5 https://icanhazip.com || curl -s --max-time 5 https://checkip.amazonaws.com
+}
+
+# Get the installed Corelight package version without running the binary
+corelightVersion () {
+    dpkg-query -W -f='${Version}' $corelight 2>/dev/null
+}
+
+# Decode the license file's JWT payload (base64url, no signature check needed to just read the fields)
+licensePayload () {
+    if [ ! -f "$licenseFile" ]; then
+        return 1
+    fi
+    local jwt payload mod
+    jwt=$(cat "$licenseFile")
+    payload=$(echo "$jwt" | cut -d. -f2 | tr '_-' '/+')
+    mod=$(( ${#payload} % 4 ))
+    if [ $mod -eq 2 ]; then
+        payload="${payload}=="
+    elif [ $mod -eq 3 ]; then
+        payload="${payload}="
+    fi
+    echo "$payload" | base64 -d 2>/dev/null
 }
 
 licensed () {
 	if [ -f "$licenseFile" ]; then
-	    CUSTOMER_LIC_NAME=`$corelight license | grep "ccs.customer=" | cut -f2 -d=`
-	    CUSTOMER_LIC_EXPIRE=`$corelight license | grep "sensor.expire" | cut -f2 -d=`
+	    CUSTOMER_LIC_NAME=$(licensePayload | sed -n 's/^ccs\.customer[[:space:]]*=[[:space:]]*//p')
+	    CUSTOMER_LIC_EXPIRE=$(licensePayload | sed -n 's/^license\.sensor\.expire[[:space:]]*=[[:space:]]*//p')
 	    echo "$CUSTOMER_LIC_NAME - Expires: $CUSTOMER_LIC_EXPIRE" ;
 	else
 	    echo " ###NO - $licenseFile does not exist###" | colorize --red ;
