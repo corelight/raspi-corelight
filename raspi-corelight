@@ -2,7 +2,7 @@
 # source <( curl https://raw.githubusercontent.com/corelight/raspi-corelight/main/raspi-corelight)
 
 
-corelightAtHomeVer="3.2"
+corelightAtHomeVer="3.3"
 corelight="corelight-softsensor"
 corelightAtHome="raspi-corelight"
 gitRepo="https://github.com/corelight/raspi-corelight.git"
@@ -161,7 +161,7 @@ corelightStat () {
     # Sensor info
     sensorStat=$(systemctl is-active $corelight | colorize)
     sensorEnabledStat=$(systemctl is-enabled $corelight | colorize)
-    sensorVersion=`$corelight -v`
+    sensorVersion=`corelightVersion`
 
     # Auto Update info
     #sysAutoUpdateStat=$(systemctl is-active apt-daily-upgrade.timer | colorize)
@@ -201,7 +201,7 @@ corelightStatus () {
     echo "Hostname:" $currentHostname
     echo "Host IP:" `hostname -I | colorize --cyan`
     echo "WAN  IP:" `wanIP | colorize --cyan`
-    echo "Corelight Version:" `$corelight -v | colorize --cyan `
+    echo "Corelight Version:" `corelightVersion | colorize --cyan `
     echo "Corelight License:" `licensed | colorize --cyan`
     echo "Corelight Service:" `sensorStatus | colorize`
     echo
@@ -219,15 +219,11 @@ runCorelightAtHome () {
         exit 0
     fi
 
-    # Test for old package repo, re-run setup to add new repo, then remove old repo
-    if [ -f /etc/apt/sources.list.d/corelight-softsensor.list ]; then
-        echo "[Removing old package repository]"
-        sudo rm /etc/apt/sources.list.d/corelight-softsensor.list
-        echo "[Re-running repository setup to add new package repository]"
+    # Test for old package repo and migrate to the new Microsensor repo if needed
+    if [ ! -f "$microsensorRepoList" ] && ls /etc/apt/sources.list.d/corelight*.list >/dev/null 2>&1; then
+        echo "[Detected an old Corelight package repository. Running repository setup to migrate to the new Microsensor repository.]"
         setupRepo
     fi
-
-
 
     if ! [ -x $installPath/$corelightAtHome ]; then
         #   This cleans up v1.0.
@@ -304,13 +300,35 @@ updateAtHome () {
 }
 
 wanIP () {
-    host myip.opendns.com resolver1.opendns.com | grep "myip.opendns.com has" | awk '{print $4}'
+    curl -s --max-time 5 https://icanhazip.com || curl -s --max-time 5 https://checkip.amazonaws.com
+}
+
+# Get the installed Corelight package version without running the binary
+corelightVersion () {
+    dpkg-query -W -f='${Version}' $corelight 2>/dev/null
+}
+
+# Decode the license file's JWT payload (base64url, no signature check needed to just read the fields)
+licensePayload () {
+    if [ ! -f "$licenseFile" ]; then
+        return 1
+    fi
+    local jwt payload mod
+    jwt=$(cat "$licenseFile")
+    payload=$(echo "$jwt" | cut -d. -f2 | tr '_-' '/+')
+    mod=$(( ${#payload} % 4 ))
+    if [ $mod -eq 2 ]; then
+        payload="${payload}=="
+    elif [ $mod -eq 3 ]; then
+        payload="${payload}="
+    fi
+    echo "$payload" | base64 -d 2>/dev/null
 }
 
 licensed () {
 	if [ -f "$licenseFile" ]; then
-	    CUSTOMER_LIC_NAME=`$corelight license | grep "ccs.customer=" | cut -f2 -d=`
-	    CUSTOMER_LIC_EXPIRE=`$corelight license | grep "sensor.expire" | cut -f2 -d=`
+	    CUSTOMER_LIC_NAME=$(licensePayload | sed -n 's/^ccs\.customer[[:space:]]*=[[:space:]]*//p')
+	    CUSTOMER_LIC_EXPIRE=$(licensePayload | sed -n 's/^license\.sensor\.expire[[:space:]]*=[[:space:]]*//p')
 	    echo "$CUSTOMER_LIC_NAME - Expires: $CUSTOMER_LIC_EXPIRE" ;
 	else
 	    echo " ###NO - $licenseFile does not exist###" | colorize --red ;
@@ -452,28 +470,72 @@ denyEth0 () {
 #    echo " password $REPO_PASSWORD" | sudo tee -a /etc/apt/auth.conf.d/corelight-softsensor.conf 1> /dev/null;
 #}
 
+microsensorRepoList="/etc/apt/sources.list.d/corelight_microsensor-stable.list"
+microsensorRepoAuth="/etc/apt/auth.conf.d/corelight_microsensor-stable.conf"
+microsensorRepoKeyring="/etc/apt/keyrings/corelight_microsensor-stable-archive-keyring.gpg"
+
 setupRepo () {
   clear ;
-  # Install PackageCloud prereqs
-  echo "[Installing PackageCloud prerequisites (debian-archive-keyring, curl, gnupg, apt-transport-https)]";
-  sudo apt install debian-archive-keyring curl gnupg apt-transport-https -y
-  # Download and run the Debian setup script for PackageCloud
-  echo "[Downloading and executing PackageCloud setup script]";
-  curl -s https://packages.corelight.com/install/repositories/corelight/stable/script.deb.sh | sudo bash
 
-  # Commented out 2022-10-12 because repo is not authenticated yet
-  # echo "[This requires your iDaptive Username and Password. ]";
-  # if [ ! -f /etc/apt/auth.conf.d/corelight-softsensor.conf ]; then
-  #     #idaptive
-  #     # Added to preserve the structure
-  #     : #NOP
-  # else
-  #     read -p "[iDaptive password has been set.  Would you like to reconfigure? (y/N)" acceptConfig
-  #     if [[ "$acceptConfig" == "y" ]] || [[ "$acceptConfig" == "yes" ]]; then
-  #         idaptive
-  #         sudo apt update
-  #     fi
-  # fi
+  if [ -f "$microsensorRepoList" ]; then
+      echo "[The new Corelight Microsensor repository is already set up.]"
+      read -p "Reconfigure it with a new token? (y/n): " acceptConfig
+      if [[ "$acceptConfig" != "y" ]] && [[ "$acceptConfig" != "yes" ]]; then
+          return
+      fi
+  fi
+
+  # Find any old Corelight repo files that are not the new Microsensor repo and not already disabled
+  oldRepoLists=$(ls /etc/apt/sources.list.d/corelight*.list 2>/dev/null | grep -vx "$microsensorRepoList")
+  oldRepoAuths=$(ls /etc/apt/auth.conf.d/corelight*.conf 2>/dev/null | grep -vx "$microsensorRepoAuth")
+
+  if [ -n "$oldRepoLists" ] || [ -n "$oldRepoAuths" ]; then
+      echo "[Detected an old Corelight package repository. It will be disabled once your new token is verified.]"
+  fi
+
+  echo "[Please enter your Corelight customer auth token (from https://my.corelight.cloud/ under Downloads | Microsensor)]:"
+  read -r AUTH_TOKEN
+  if [ -z "$AUTH_TOKEN" ]; then
+      echo "[ERROR: No token entered. Aborting repository setup.]" | colorize
+      return 1
+  fi
+
+  echo "[Testing auth token against the Microsensor package repository...]"
+  tokenTestCode=$(curl -sL -o /dev/null -w "%{http_code}" "https://${AUTH_TOKEN}:@pkgrepos.corelight.cloud/corelight/microsensor-stable/gpgkey")
+  if [ "$tokenTestCode" != "200" ]; then
+      echo "[ERROR: Token test failed (HTTP $tokenTestCode). No changes have been made.]" | colorize
+      return 1
+  fi
+  echo "[Token verified.]" | colorize --green
+
+  # Token is good, now safe to disable any old repo files
+  for f in $oldRepoLists $oldRepoAuths; do
+      echo "[Disabling old repository file: $f]"
+      sudo mv "$f" "$f.disabled"
+  done
+
+  echo "[Installing Microsensor repository prerequisites (curl, gnupg, apt-transport-https)]";
+  sudo apt install -y curl gnupg apt-transport-https
+
+  echo "[Downloading repository signing key]";
+  sudo mkdir -p /etc/apt/keyrings
+  curl -fsSL "https://${AUTH_TOKEN}:@pkgrepos.corelight.cloud/corelight/microsensor-stable/gpgkey" | gpg --dearmor | sudo tee "$microsensorRepoKeyring" > /dev/null
+  sudo chmod 644 "$microsensorRepoKeyring"
+
+  echo "[Configuring the Microsensor stable repository]";
+  sudo tee "$microsensorRepoList" > /dev/null <<EOF
+deb [signed-by=$microsensorRepoKeyring] https://pkgrepos.corelight.cloud/corelight/microsensor-stable/any/ any main
+
+deb-src [signed-by=$microsensorRepoKeyring] https://pkgrepos.corelight.cloud/corelight/microsensor-stable/any/ any main
+EOF
+
+  sudo tee "$microsensorRepoAuth" > /dev/null <<EOF
+machine pkgrepos.corelight.cloud/corelight/microsensor-stable/ login $AUTH_TOKEN password irrelevant
+EOF
+  sudo chmod 600 "$microsensorRepoAuth"
+
+  echo "[Updating local repository cache]";
+  sudo apt update
 }
 
 editCorelightCfg () {
@@ -983,7 +1045,7 @@ maintainMenu () {
     echo "$menuPath" | colorize --reverse --cyan
     echo
 
-    select selection in "BACK" "Restart Sensor" "Stop Sensor" "Edit Corelight Config" "Define Monitor Interface" "Install License" "Install Corelight" "Health Check" "Setup Corelight Installation Credentials" "Interface Stats"
+    select selection in "BACK" "Restart Sensor" "Stop Sensor" "Edit Corelight Config" "Define Monitor Interface" "Install License" "Install Corelight" "Health Check" "Set Up Corelight Package Repository" "Interface Stats"
     do
         case "$selection" in
             "Restart Sensor")

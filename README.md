@@ -1,8 +1,8 @@
-# Corelight@Home (`raspi-corelight` v3.2)
+# Corelight@Home (`raspi-corelight` v3.3)
 
-### Configure the Pi to Run Corelight Software Sensor 
+### Configure the Pi to Run Corelight Microsensor
 
-The Corelight Software Sensor is a 64-bit application, so we have created a configuration tool `raspi-corelight` to perform initial configuration of the sensor and Raspberry Pi OS.  To install and run this tool, perform the following from a terminal window on your Raspberry Pi:
+The Corelight Microsensor is a 64-bit application, so we have created a configuration tool `raspi-corelight` to perform initial configuration of the sensor and Raspberry Pi OS.  To install and run this tool, perform the following from a terminal window on your Raspberry Pi:
 
 **For official Raspberry Pi OS (64bit)**
 
